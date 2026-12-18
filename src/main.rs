@@ -10,8 +10,8 @@ fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Extrator de Frames")
-            .with_inner_size([780.0, 660.0])
-            .with_min_inner_size([620.0, 520.0]),
+            .with_inner_size([820.0, 720.0])
+            .with_min_inner_size([540.0, 500.0]),
         ..Default::default()
     };
 

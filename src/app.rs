@@ -1,6 +1,7 @@
 use crate::extractor::{
     collect_videos_in_folder, detect_gpus, detect_hwaccels, find_ffmpeg_binaries,
-    run_extraction_batch, GpuDevice, HwAccel, ProgressEvent, SUPPORTED_EXTENSIONS,
+    run_extraction_batch, sanitize_frame_prefix, GpuDevice, HwAccel, ProgressEvent,
+    SUPPORTED_EXTENSIONS,
 };
 use eframe::egui;
 use std::path::PathBuf;
@@ -8,7 +9,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ExtractMode {
@@ -25,9 +26,11 @@ pub struct ExtratorApp {
 
     frame_count: u32,
     frame_count_input: String,
+    frame_prefix_input: String,
     jpeg_quality: u8,
     hwaccel: HwAccel,
     multi_gpu: bool,
+    auto_resource_control: bool,
     parallel_videos: usize,
 
     ffmpeg_path: Option<PathBuf>,
@@ -45,8 +48,61 @@ pub struct ExtratorApp {
     logs: Vec<String>,
 }
 
+fn configure_style(ctx: &egui::Context) {
+    let mut style = (*ctx.style()).clone();
+    style.text_styles = [
+        (
+            egui::TextStyle::Heading,
+            egui::FontId::new(21.5, egui::FontFamily::Proportional),
+        ),
+        (
+            egui::TextStyle::Body,
+            egui::FontId::new(14.5, egui::FontFamily::Proportional),
+        ),
+        (
+            egui::TextStyle::Button,
+            egui::FontId::new(14.5, egui::FontFamily::Proportional),
+        ),
+        (
+            egui::TextStyle::Monospace,
+            egui::FontId::new(12.5, egui::FontFamily::Monospace),
+        ),
+        (
+            egui::TextStyle::Small,
+            egui::FontId::new(12.0, egui::FontFamily::Proportional),
+        ),
+    ]
+    .into();
+
+    style.spacing.item_spacing = egui::vec2(8.0, 8.0);
+    style.spacing.button_padding = egui::vec2(12.0, 7.0);
+    style.spacing.interact_size = egui::vec2(40.0, 30.0);
+    style.spacing.slider_width = 160.0;
+
+    let mut visuals = egui::Visuals::dark();
+    visuals.window_rounding = egui::Rounding::same(8.0);
+    visuals.widgets.inactive.rounding = egui::Rounding::same(6.0);
+    visuals.widgets.hovered.rounding = egui::Rounding::same(6.0);
+    visuals.widgets.active.rounding = egui::Rounding::same(6.0);
+    visuals.widgets.noninteractive.rounding = egui::Rounding::same(6.0);
+    visuals.panel_fill = egui::Color32::from_rgb(20, 22, 28);
+    style.visuals = visuals;
+
+    ctx.set_style(style);
+}
+
+fn card_frame() -> egui::Frame {
+    egui::Frame::none()
+        .fill(egui::Color32::from_rgb(30, 33, 40))
+        .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(56, 62, 74)))
+        .rounding(8.0)
+        .inner_margin(12.0)
+}
+
 impl ExtratorApp {
-    pub fn new(_cc: &eframe::CreationContext<'_>) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        configure_style(&cc.egui_ctx);
+
         let binaries = find_ffmpeg_binaries();
         let (ffmpeg_path, ffprobe_path, detected_hwaccels) = match binaries {
             Some((ff, fp)) => {
@@ -68,9 +124,11 @@ impl ExtratorApp {
             output_dir: None,
             frame_count: 60,
             frame_count_input: "60".to_string(),
+            frame_prefix_input: String::new(),
             jpeg_quality: 2,
             hwaccel: HwAccel::Auto,
             multi_gpu,
+            auto_resource_control: true,
             parallel_videos: default_parallel,
             ffmpeg_path,
             ffprobe_path,
@@ -177,17 +235,19 @@ impl ExtratorApp {
         self.is_running = true;
         self.started_at = Some(Instant::now());
         self.cancel_flag = Arc::new(AtomicBool::new(false));
-        self.status_text = format!("Iniciando extração de {} vídeo(s)...", videos.len());
+        self.status_text = format!("Analisando {} vídeo(s)...", videos.len());
 
         let (tx, rx) = mpsc::channel();
         self.rx = Some(rx);
 
         let frame_count = self.frame_count.max(1);
         let jpeg_quality = self.jpeg_quality;
+        let frame_prefix = self.frame_prefix_input.clone();
         let hwaccel = self.hwaccel;
         let detected = self.detected_hwaccels.clone();
         let multi_gpu = self.multi_gpu;
         let gpus = self.detected_gpus.clone();
+        let auto_resource_control = self.auto_resource_control;
         let parallel_videos = if self.mode == ExtractMode::Batch {
             self.parallel_videos
         } else {
@@ -203,11 +263,13 @@ impl ExtratorApp {
                 output_dir,
                 frame_count,
                 jpeg_quality,
+                frame_prefix,
                 hwaccel,
                 detected,
                 multi_gpu,
                 gpus,
                 parallel_videos,
+                auto_resource_control,
                 cancel,
                 tx,
             );
@@ -243,278 +305,405 @@ impl eframe::App for ExtratorApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_events();
         if self.is_running {
-            ctx.request_repaint();
+            ctx.request_repaint_after(Duration::from_millis(100));
         }
 
-        egui::CentralPanel::default().show(ctx, |ui| {
-            ui.heading("Extrator de Frames (.jpg)");
-            ui.add_space(4.0);
-
-            if self.ffmpeg_path.is_none() || self.ffprobe_path.is_none() {
+        egui::TopBottomPanel::top("header_panel")
+            .frame(
                 egui::Frame::none()
-                    .fill(egui::Color32::from_rgb(90, 30, 30))
-                    .inner_margin(8.0)
-                    .rounding(4.0)
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.colored_label(
-                                egui::Color32::WHITE,
-                                "ffmpeg.exe / ffprobe.exe não encontrados no PATH ou na pasta do aplicativo.",
-                            );
-                            if ui.button("Localizar ffmpeg.exe").clicked() {
-                                self.locate_ffmpeg_manually();
-                            }
-                        });
-                    });
-                ui.add_space(6.0);
-            }
-
-            // Modo
-            ui.horizontal(|ui| {
-                ui.label("Modo:");
-                ui.add_enabled_ui(!self.is_running, |ui| {
-                    ui.radio_value(&mut self.mode, ExtractMode::Single, "Vídeo Único");
-                    ui.radio_value(&mut self.mode, ExtractMode::Batch, "Extração em Lote");
-                });
-            });
-            ui.separator();
-
-            // Seleção de Entrada
-            ui.add_enabled_ui(!self.is_running, |ui| match self.mode {
-                ExtractMode::Single => {
-                    ui.horizontal(|ui| {
-                        if ui.button("Selecionar Vídeo").clicked() {
-                            if let Some(file) = rfd::FileDialog::new()
-                                .set_title("Selecionar Vídeo")
-                                .add_filter("Vídeos", SUPPORTED_EXTENSIONS)
-                                .pick_file()
-                            {
-                                self.single_video = Some(file);
-                            }
-                        }
-                        match &self.single_video {
-                            Some(p) => ui.label(p.display().to_string()),
-                            None => ui.weak("Nenhum vídeo selecionado"),
+                    .fill(egui::Color32::from_rgb(24, 27, 34))
+                    .inner_margin(egui::Margin::symmetric(14.0, 10.0)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.heading("Extrator de Frames");
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let gpu_info = if self.detected_gpus.is_empty() {
+                            "Sem GPU".to_string()
+                        } else if self.detected_gpus.len() == 1 {
+                            self.detected_gpus[0].name.clone()
+                        } else {
+                            format!("{} GPUs", self.detected_gpus.len())
                         };
+                        ui.weak(format!("CPU: {} núcleos | {}", num_cpus::get(), gpu_info));
                     });
-                }
-                ExtractMode::Batch => {
-                    ui.horizontal(|ui| {
-                        if ui.button("Selecionar Vídeos").clicked() {
-                            if let Some(files) = rfd::FileDialog::new()
-                                .set_title("Selecionar Vídeos")
-                                .add_filter("Vídeos", SUPPORTED_EXTENSIONS)
-                                .pick_files()
-                            {
-                                for f in files {
-                                    if !self.batch_videos.contains(&f) {
-                                        self.batch_videos.push(f);
-                                    }
-                                }
-                            }
-                        }
-                        if ui.button("Selecionar Pasta").clicked() {
-                            if let Some(folder) = rfd::FileDialog::new()
-                                .set_title("Selecionar Pasta com Vídeos")
-                                .pick_folder()
-                            {
-                                let found =
-                                    collect_videos_in_folder(&folder, self.include_subfolders);
-                                for f in found {
-                                    if !self.batch_videos.contains(&f) {
-                                        self.batch_videos.push(f);
-                                    }
-                                }
-                            }
-                        }
-                        if ui.button("Limpar Lista").clicked() {
-                            self.batch_videos.clear();
-                        }
-                        ui.checkbox(&mut self.include_subfolders, "Incluir subpastas");
-                    });
-
-                    ui.label(format!("Vídeos na fila: {}", self.batch_videos.len()));
-                    egui::ScrollArea::vertical()
-                        .id_salt("batch_list")
-                        .max_height(95.0)
-                        .show(ui, |ui| {
-                            for v in &self.batch_videos {
-                                ui.small(v.display().to_string());
-                            }
-                        });
-                }
-            });
-
-            ui.add_space(4.0);
-
-            // Pasta de Exportação
-            ui.add_enabled_ui(!self.is_running, |ui| {
-                ui.horizontal(|ui| {
-                    if ui.button("Selecionar Pasta de Destino").clicked() {
-                        if let Some(folder) = rfd::FileDialog::new()
-                            .set_title("Selecionar Pasta de Exportação")
-                            .pick_folder()
-                        {
-                            self.output_dir = Some(folder);
-                        }
-                    }
-                    match &self.output_dir {
-                        Some(p) => ui.label(p.display().to_string()),
-                        None => ui.weak("Nenhuma pasta de destino selecionada"),
-                    };
                 });
-                ui.small("Uma subpasta com o nome resumido de cada vídeo será criada dentro da pasta de destino.");
             });
 
-            ui.separator();
+        egui::TopBottomPanel::bottom("action_panel")
+            .frame(
+                egui::Frame::none()
+                    .fill(egui::Color32::from_rgb(24, 27, 34))
+                    .inner_margin(egui::Margin::symmetric(14.0, 10.0)),
+            )
+            .show(ctx, |ui| {
+                let valid_frame_count = self
+                    .frame_count_input
+                    .parse::<u32>()
+                    .map(|v| v >= 1)
+                    .unwrap_or(false);
+                let can_start = !self.is_running
+                    && valid_frame_count
+                    && self.ffmpeg_path.is_some()
+                    && self.ffprobe_path.is_some()
+                    && self.output_dir.is_some()
+                    && match self.mode {
+                        ExtractMode::Single => self.single_video.is_some(),
+                        ExtractMode::Batch => !self.batch_videos.is_empty(),
+                    };
 
-            // Quantidade de Frames
-            ui.add_enabled_ui(!self.is_running, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label("Quantidade de frames:");
-                    let resp = ui.add(
-                        egui::TextEdit::singleline(&mut self.frame_count_input)
-                            .desired_width(70.0)
-                            .hint_text("Ex: 45"),
-                    );
-                    if resp.changed() {
-                        self.frame_count_input.retain(|c| c.is_ascii_digit());
-                        if let Ok(val) = self.frame_count_input.parse::<u32>() {
-                            if val >= 1 {
-                                self.frame_count = val;
-                            }
+                ui.horizontal_wrapped(|ui| {
+                    let start_btn = egui::Button::new(
+                        egui::RichText::new("Extrair Frames")
+                            .strong()
+                            .color(egui::Color32::WHITE),
+                    )
+                    .fill(if can_start {
+                        egui::Color32::from_rgb(37, 99, 235)
+                    } else {
+                        egui::Color32::from_rgb(55, 65, 81)
+                    })
+                    .min_size(egui::vec2(170.0, 38.0));
+
+                    if ui.add_enabled(can_start, start_btn).clicked() {
+                        self.start_extraction();
+                    }
+
+                    if self.is_running {
+                        let cancel_btn = egui::Button::new(
+                            egui::RichText::new("Cancelar")
+                                .strong()
+                                .color(egui::Color32::WHITE),
+                        )
+                        .fill(egui::Color32::from_rgb(185, 28, 28))
+                        .min_size(egui::vec2(115.0, 38.0));
+                        if ui.add(cancel_btn).clicked() {
+                            self.cancel_flag.store(true, Ordering::Relaxed);
+                            self.status_text = "Cancelando...".to_string();
                         }
                     }
-                    for preset in [10u32, 20, 30, 50, 60, 100, 120, 200, 300] {
-                        if ui
-                            .selectable_label(self.frame_count == preset, preset.to_string())
-                            .clicked()
-                        {
-                            self.frame_count = preset;
-                            self.frame_count_input = preset.to_string();
+
+                    if let Some(out) = &self.output_dir {
+                        let open_btn =
+                            egui::Button::new("Abrir Pasta de Saída").min_size(egui::vec2(165.0, 38.0));
+                        if ui.add(open_btn).clicked() {
+                            let _ = Command::new("explorer").arg(out).spawn();
                         }
                     }
                 });
 
                 ui.add_space(4.0);
+                let progress = if self.total_count > 0 {
+                    self.completed_count as f32 / self.total_count as f32
+                } else {
+                    0.0
+                };
+                ui.add(
+                    egui::ProgressBar::new(progress)
+                        .desired_height(22.0)
+                        .show_percentage()
+                        .text(&self.status_text),
+                );
 
-                // Desempenho e Qualidade
-                ui.horizontal(|ui| {
-                    ui.label("Aceleração:");
-                    egui::ComboBox::from_id_salt("hwaccel_combo")
-                        .selected_text(self.hwaccel.label())
-                        .show_ui(ui, |ui| {
-                            for &accel in HwAccel::ALL {
-                                ui.selectable_value(&mut self.hwaccel, accel, accel.label());
+                if let Some(started) = self.started_at {
+                    ui.small(format!(
+                        "Tempo decorrido: {:.1}s",
+                        started.elapsed().as_secs_f64()
+                    ));
+                }
+            });
+
+        egui::CentralPanel::default().show(ctx, |ui| {
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    if self.ffmpeg_path.is_none() || self.ffprobe_path.is_none() {
+                        egui::Frame::none()
+                            .fill(egui::Color32::from_rgb(100, 32, 32))
+                            .rounding(8.0)
+                            .inner_margin(10.0)
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.colored_label(
+                                        egui::Color32::WHITE,
+                                        "ffmpeg.exe / ffprobe.exe não encontrados.",
+                                    );
+                                    if ui.button("Localizar ffmpeg.exe").clicked() {
+                                        self.locate_ffmpeg_manually();
+                                    }
+                                });
+                            });
+                        ui.add_space(4.0);
+                    }
+
+                    // Card 1: Origem dos Vídeos
+                    card_frame().show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.strong("1. Origem dos Vídeos");
+                        ui.add_enabled_ui(!self.is_running, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                if ui
+                                    .selectable_label(
+                                        self.mode == ExtractMode::Single,
+                                        "  Vídeo Único  ",
+                                    )
+                                    .clicked()
+                                {
+                                    self.mode = ExtractMode::Single;
+                                }
+                                if ui
+                                    .selectable_label(
+                                        self.mode == ExtractMode::Batch,
+                                        "  Extração em Lote  ",
+                                    )
+                                    .clicked()
+                                {
+                                    self.mode = ExtractMode::Batch;
+                                }
+                            });
+
+                            match self.mode {
+                                ExtractMode::Single => {
+                                    ui.horizontal_wrapped(|ui| {
+                                        if ui.button("Selecionar Vídeo").clicked() {
+                                            if let Some(file) = rfd::FileDialog::new()
+                                                .set_title("Selecionar Vídeo")
+                                                .add_filter("Vídeos", SUPPORTED_EXTENSIONS)
+                                                .pick_file()
+                                            {
+                                                self.single_video = Some(file);
+                                            }
+                                        }
+                                        match &self.single_video {
+                                            Some(p) => {
+                                                ui.add(
+                                                    egui::Label::new(p.display().to_string())
+                                                        .truncate(),
+                                                );
+                                            }
+                                            None => {
+                                                ui.weak("Nenhum vídeo selecionado");
+                                            }
+                                        }
+                                    });
+                                }
+                                ExtractMode::Batch => {
+                                    ui.horizontal_wrapped(|ui| {
+                                        if ui.button("Selecionar Vídeos").clicked() {
+                                            if let Some(files) = rfd::FileDialog::new()
+                                                .set_title("Selecionar Vídeos")
+                                                .add_filter("Vídeos", SUPPORTED_EXTENSIONS)
+                                                .pick_files()
+                                            {
+                                                for f in files {
+                                                    if !self.batch_videos.contains(&f) {
+                                                        self.batch_videos.push(f);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        if ui.button("Selecionar Pasta").clicked() {
+                                            if let Some(folder) = rfd::FileDialog::new()
+                                                .set_title("Selecionar Pasta com Vídeos")
+                                                .pick_folder()
+                                            {
+                                                let found = collect_videos_in_folder(
+                                                    &folder,
+                                                    self.include_subfolders,
+                                                );
+                                                for f in found {
+                                                    if !self.batch_videos.contains(&f) {
+                                                        self.batch_videos.push(f);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        if ui.button("Limpar Lista").clicked() {
+                                            self.batch_videos.clear();
+                                        }
+                                        ui.checkbox(
+                                            &mut self.include_subfolders,
+                                            "Incluir subpastas",
+                                        );
+                                    });
+
+                                    ui.label(format!(
+                                        "Vídeos na fila: {}",
+                                        self.batch_videos.len()
+                                    ));
+                                    if !self.batch_videos.is_empty() {
+                                        egui::ScrollArea::vertical()
+                                            .id_salt("batch_list")
+                                            .max_height(80.0)
+                                            .show(ui, |ui| {
+                                                for v in &self.batch_videos {
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            egui::RichText::new(
+                                                                v.display().to_string(),
+                                                            )
+                                                            .small(),
+                                                        )
+                                                        .truncate(),
+                                                    );
+                                                }
+                                            });
+                                    }
+                                }
                             }
                         });
-
-                    ui.add_space(12.0);
-                    ui.label("Qualidade JPG (1=Máx, 15=Compacto):");
-                    ui.add(egui::Slider::new(&mut self.jpeg_quality, 1..=15));
-                });
-
-                if self.mode == ExtractMode::Batch {
-                    ui.horizontal(|ui| {
-                        ui.label("Vídeos em paralelo:");
-                        ui.add(egui::Slider::new(&mut self.parallel_videos, 1..=8));
                     });
-                }
 
-                ui.horizontal(|ui| {
-                    let multi_gpu_enabled =
-                        self.hwaccel != HwAccel::Cpu && self.detected_gpus.len() > 1;
-                    ui.add_enabled(
-                        multi_gpu_enabled,
-                        egui::Checkbox::new(
-                            &mut self.multi_gpu,
-                            "Multi-GPU (distribuir entre GPUs)",
-                        ),
-                    );
-                    let gpu_summary = if self.detected_gpus.is_empty() {
-                        "Nenhuma GPU detectada".to_string()
-                    } else if self.detected_gpus.len() == 1 {
-                        format!("1 GPU: {}", self.detected_gpus[0].name)
-                    } else {
-                        let list: Vec<String> = self
-                            .detected_gpus
-                            .iter()
-                            .map(|g| format!("[{}] {}", g.index, g.name))
-                            .collect();
-                        format!("GPUs ({}): {}", self.detected_gpus.len(), list.join(" | "))
-                    };
-                    ui.weak(gpu_summary);
-                });
-            });
+                    // Card 2: Pasta de Destino e Nome Base
+                    card_frame().show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.strong("2. Pasta de Destino e Nome das Imagens");
+                        ui.add_enabled_ui(!self.is_running, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                if ui.button("Selecionar Pasta de Destino").clicked() {
+                                    if let Some(folder) = rfd::FileDialog::new()
+                                        .set_title("Selecionar Pasta de Exportação")
+                                        .pick_folder()
+                                    {
+                                        self.output_dir = Some(folder);
+                                    }
+                                }
+                                match &self.output_dir {
+                                    Some(p) => {
+                                        ui.add(
+                                            egui::Label::new(p.display().to_string()).truncate(),
+                                        );
+                                    }
+                                    None => {
+                                        ui.weak("Nenhuma pasta selecionada");
+                                    }
+                                }
+                            });
 
-            ui.separator();
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label("Nome base das imagens (opcional):");
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.frame_prefix_input)
+                                        .desired_width(180.0)
+                                        .hint_text("Padrão: frame"),
+                                );
+                                let preview = sanitize_frame_prefix(&self.frame_prefix_input);
+                                ui.weak(format!("Exemplo: {preview}_0001.jpg"));
+                            });
+                        });
+                    });
 
-            // Ações
-            let valid_frame_count = self
-                .frame_count_input
-                .parse::<u32>()
-                .map(|v| v >= 1)
-                .unwrap_or(false);
-            let can_start = !self.is_running
-                && valid_frame_count
-                && self.ffmpeg_path.is_some()
-                && self.ffprobe_path.is_some()
-                && self.output_dir.is_some()
-                && match self.mode {
-                    ExtractMode::Single => self.single_video.is_some(),
-                    ExtractMode::Batch => !self.batch_videos.is_empty(),
-                };
+                    // Card 3: Quantidade de Frames
+                    card_frame().show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.strong("3. Quantidade de Frames");
+                        ui.add_enabled_ui(!self.is_running, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label("Quantidade:");
+                                let resp = ui.add(
+                                    egui::TextEdit::singleline(&mut self.frame_count_input)
+                                        .desired_width(80.0)
+                                        .hint_text("Ex: 45"),
+                                );
+                                if resp.changed() {
+                                    self.frame_count_input.retain(|c| c.is_ascii_digit());
+                                    if let Ok(val) = self.frame_count_input.parse::<u32>() {
+                                        if val >= 1 {
+                                            self.frame_count = val;
+                                        }
+                                    }
+                                }
+                                for preset in [10u32, 20, 30, 50, 60, 100, 120, 200, 300] {
+                                    if ui
+                                        .selectable_label(
+                                            self.frame_count == preset,
+                                            format!(" {preset} "),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.frame_count = preset;
+                                        self.frame_count_input = preset.to_string();
+                                    }
+                                }
+                            });
+                        });
+                    });
 
-            ui.horizontal(|ui| {
-                if ui
-                    .add_enabled(can_start, egui::Button::new("Extrair Frames"))
-                    .clicked()
-                {
-                    self.start_extraction();
-                }
+                    // Card 4: Desempenho e Hardware
+                    card_frame().show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.strong("4. Desempenho e Hardware");
+                        ui.add_enabled_ui(!self.is_running, |ui| {
+                            ui.checkbox(
+                                &mut self.auto_resource_control,
+                                "Controle Inteligente de Recursos (Automático)",
+                            );
+                            ui.weak("Vídeos pesados (4K/alta taxa) rodam 1 por vez para não travar o PC; vídeos leves rodam em paralelo.");
 
-                if self.is_running && ui.button("Cancelar").clicked() {
-                    self.cancel_flag.store(true, Ordering::Relaxed);
-                    self.status_text = "Cancelando...".to_string();
-                }
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label("Aceleração:");
+                                egui::ComboBox::from_id_salt("hwaccel_combo")
+                                    .selected_text(self.hwaccel.label())
+                                    .show_ui(ui, |ui| {
+                                        for &accel in HwAccel::ALL {
+                                            ui.selectable_value(
+                                                &mut self.hwaccel,
+                                                accel,
+                                                accel.label(),
+                                            );
+                                        }
+                                    });
 
-                if let Some(out) = &self.output_dir {
-                    if ui.button("Abrir Pasta de Saída").clicked() {
-                        let _ = Command::new("explorer").arg(out).spawn();
-                    }
-                }
-            });
+                                ui.add_space(8.0);
+                                let q_label = match self.jpeg_quality {
+                                    1..=2 => "Máxima",
+                                    3..=5 => "Alta",
+                                    6..=10 => "Média",
+                                    _ => "Compacta",
+                                };
+                                ui.label(format!("Qualidade JPG ({q_label}):"));
+                                ui.add(egui::Slider::new(&mut self.jpeg_quality, 1..=15));
+                            });
 
-            ui.add_space(6.0);
+                            if self.mode == ExtractMode::Batch {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label("Máx. vídeos em paralelo:");
+                                    ui.add(egui::Slider::new(&mut self.parallel_videos, 1..=8));
+                                });
+                            }
 
-            // Progresso & Log
-            let progress = if self.total_count > 0 {
-                self.completed_count as f32 / self.total_count as f32
-            } else {
-                0.0
-            };
-            ui.add(
-                egui::ProgressBar::new(progress)
-                    .show_percentage()
-                    .text(&self.status_text),
-            );
+                            if self.detected_gpus.len() > 1 {
+                                ui.add_enabled(
+                                    self.hwaccel != HwAccel::Cpu,
+                                    egui::Checkbox::new(
+                                        &mut self.multi_gpu,
+                                        "Multi-GPU (distribuir entre GPUs)",
+                                    ),
+                                );
+                            }
+                        });
+                    });
 
-            if let Some(started) = self.started_at {
-                ui.small(format!(
-                    "Tempo decorrido: {:.1}s",
-                    started.elapsed().as_secs_f64()
-                ));
-            }
-
-            ui.add_space(4.0);
-            ui.label("Log:");
-            egui::ScrollArea::vertical()
-                .id_salt("log_area")
-                .stick_to_bottom(true)
-                .show(ui, |ui| {
-                    for line in &self.logs {
-                        ui.small(line);
-                    }
+                    // Card 5: Log
+                    card_frame().show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.strong("Log de Execução");
+                        egui::ScrollArea::vertical()
+                            .id_salt("log_area")
+                            .min_scrolled_height(90.0)
+                            .max_height(160.0)
+                            .stick_to_bottom(true)
+                            .show(ui, |ui| {
+                                if self.logs.is_empty() {
+                                    ui.weak("Nenhuma atividade registrada ainda.");
+                                } else {
+                                    for line in &self.logs {
+                                        ui.monospace(line);
+                                    }
+                                }
+                            });
+                    });
                 });
         });
     }

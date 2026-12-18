@@ -11,15 +11,17 @@ Aplicação desktop nativa para Windows desenvolvida em **Rust** (`eframe`/`egui
 - **Seletores de Arquivos e Pastas**:
   - **Modo Vídeo Único**: selecione um vídeo específico.
   - **Modo Extração em Lote**: selecione vários vídeos ou uma pasta inteira (com opção de incluir subpastas) e configure quantos vídeos processar em paralelo.
-- **Organização Automática na Exportação**: dentro da pasta de destino selecionada, cria automaticamente uma subpasta com o **nome resumido e sanitizado** do vídeo (até 32 caracteres, sem colisões) e salva os frames em formato `.jpg`.
+- **Organização Automática e Nome Base Personalizado**: dentro da pasta de destino selecionada, cria automaticamente uma subpasta com o **nome resumido e sanitizado** do vídeo (até 32 caracteres, sem colisões) e salva os frames em `.jpg`. Você também pode definir um **nome base personalizado** para as imagens (ex.: `cena_0001.jpg`) ou deixar em branco para usar o padrão (`frame_0001.jpg`).
 - **Formatos de Vídeo Suportados**:
   `mp4`, `mkv`, `avi`, `mov`, `wmv`, `flv`, `webm`, `m4v`, `mpg`, `mpeg`, `ts`, `mts`, `m2ts`, `3gp`, `ogv`, `vob`, `asf`.
+- **Controle Inteligente de Recursos (Automático)**: analisa resolução, bitrate, tamanho e codec de cada vídeo (**Leve**, **Médio** ou **Pesado**). Vídeos pesados (4K/alta taxa) são processados **1 por vez** com threads limitadas e prioridade `BELOW_NORMAL` para não travar o PC, enquanto vídeos leves rodam em paralelo automaticamente.
 - **Desempenho Máximo (Estratégia Híbrida)**:
   - **Fast-seek paralelo (`rayon`)**: para extrações esparsas (ex.: 60 frames de um vídeo de 10 minutos), busca e decodifica apenas os instantes exatos em paralelo.
-  - **Passagem única multi-thread**: para extrações densas (ex.: 1 frame por segundo), usa decodificação contínua com `-threads 0`.
+  - **Passagem única multi-thread**: para extrações densas (ex.: 1 frame por segundo), usa decodificação contínua otimizada.
 - **Aceleração por Hardware (CPU, GPU e Multi-GPU) com Fallback Automático**:
   - Detecta automaticamente os aceleradores disponíveis no PC (`d3d11va`, `dxva2`, `cuda`, `qsv`, `vulkan`) e faz fallback automático para `CPU (Multi-thread)` se alguma GPU não suportar o codec.
   - **Multi-GPU**: detecta múltiplas GPUs no Windows e distribui os frames (em vídeo único esparso) ou os vídeos (em lote) entre todas as GPUs disponíveis.
+- **Interface Responsiva**: layout em cards com barra de ações e progresso fixa no rodapé, tipografia legível e adaptação automática ao tamanho da janela.
 
 ---
 

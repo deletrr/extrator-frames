@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use walkdir::WalkDir;
 
@@ -15,6 +15,8 @@ use std::os::windows::process::CommandExt;
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+#[cfg(windows)]
+const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
 
 pub const SUPPORTED_EXTENSIONS: &[&str] = &[
     "mp4", "mkv", "avi", "mov", "wmv", "flv", "webm", "m4v", "mpg", "mpeg", "ts", "mts", "m2ts",
@@ -73,6 +75,33 @@ pub struct GpuDevice {
     pub name: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VideoWeight {
+    Light,
+    Medium,
+    Heavy,
+}
+
+impl VideoWeight {
+    pub fn label(self) -> &'static str {
+        match self {
+            VideoWeight::Light => "Leve",
+            VideoWeight::Medium => "Médio",
+            VideoWeight::Heavy => "Pesado",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct VideoInfo {
+    pub duration: f64,
+    pub width: u32,
+    pub height: u32,
+    pub bitrate: u64,
+    pub file_size: u64,
+    pub codec: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct ExtractResult {
     pub video_path: PathBuf,
@@ -81,6 +110,7 @@ pub struct ExtractResult {
     pub elapsed: Duration,
     pub accel_used: HwAccel,
     pub accel_label: String,
+    pub weight: VideoWeight,
 }
 
 #[derive(Debug, Clone)]
@@ -114,11 +144,17 @@ struct FfprobeOutput {
 #[derive(Debug, Deserialize)]
 struct FfprobeFormat {
     duration: Option<String>,
+    bit_rate: Option<String>,
+    size: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
 struct FfprobeStream {
     codec_type: Option<String>,
+    codec_name: Option<String>,
+    width: Option<u32>,
+    height: Option<u32>,
+    bit_rate: Option<String>,
     duration: Option<String>,
 }
 
@@ -129,7 +165,7 @@ fn new_command(program: &Path) -> Command {
         .stderr(Stdio::piped());
     #[cfg(windows)]
     {
-        cmd.creation_flags(CREATE_NO_WINDOW);
+        cmd.creation_flags(CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS);
     }
     cmd
 }
@@ -263,7 +299,7 @@ pub fn detect_hwaccels(ffmpeg: &Path) -> Vec<HwAccel> {
     detected
 }
 
-pub fn probe_duration(ffprobe: &Path, video: &Path) -> Result<f64, String> {
+pub fn probe_video_info(ffprobe: &Path, video: &Path) -> Result<VideoInfo, String> {
     let output = new_command(ffprobe)
         .args(["-v", "quiet", "-print_format", "json", "-show_format", "-show_streams"])
         .arg(video)
@@ -277,31 +313,167 @@ pub fn probe_duration(ffprobe: &Path, video: &Path) -> Result<f64, String> {
     let parsed: FfprobeOutput = serde_json::from_slice(&output.stdout)
         .map_err(|e| format!("Falha ao ler JSON do ffprobe: {e}"))?;
 
+    let mut duration: Option<f64> = None;
+    let mut bitrate: u64 = 0;
+    let mut file_size: u64 = std::fs::metadata(video).map(|m| m.len()).unwrap_or(0);
+
     if let Some(fmt) = parsed.format {
         if let Some(dur_str) = fmt.duration {
             if let Ok(dur) = dur_str.parse::<f64>() {
                 if dur.is_finite() && dur > 0.0 {
-                    return Ok(dur);
+                    duration = Some(dur);
                 }
             }
         }
+        if let Some(br_str) = fmt.bit_rate {
+            if let Ok(br) = br_str.parse::<u64>() {
+                bitrate = br;
+            }
+        }
+        if let Some(sz_str) = fmt.size {
+            if let Ok(sz) = sz_str.parse::<u64>() {
+                file_size = sz;
+            }
+        }
     }
+
+    let mut width: u32 = 0;
+    let mut height: u32 = 0;
+    let mut codec = String::new();
 
     if let Some(streams) = parsed.streams {
         for stream in streams {
             if stream.codec_type.as_deref() == Some("video") {
-                if let Some(dur_str) = stream.duration {
-                    if let Ok(dur) = dur_str.parse::<f64>() {
-                        if dur.is_finite() && dur > 0.0 {
-                            return Ok(dur);
+                width = stream.width.unwrap_or(0);
+                height = stream.height.unwrap_or(0);
+                codec = stream.codec_name.unwrap_or_default().to_ascii_lowercase();
+                if bitrate == 0 {
+                    if let Some(br_str) = stream.bit_rate {
+                        if let Ok(br) = br_str.parse::<u64>() {
+                            bitrate = br;
                         }
                     }
                 }
+                if duration.is_none() {
+                    if let Some(dur_str) = stream.duration {
+                        if let Ok(dur) = dur_str.parse::<f64>() {
+                            if dur.is_finite() && dur > 0.0 {
+                                duration = Some(dur);
+                            }
+                        }
+                    }
+                }
+                break;
             }
         }
     }
 
-    Err("Não foi possível determinar a duração do vídeo".to_string())
+    let duration = duration.ok_or_else(|| "Não foi possível determinar a duração do vídeo".to_string())?;
+    Ok(VideoInfo {
+        duration,
+        width,
+        height,
+        bitrate,
+        file_size,
+        codec,
+    })
+}
+
+pub fn classify_video_weight(info: &VideoInfo, frame_count: u32) -> VideoWeight {
+    let pixels = info.width as u64 * info.height as u64;
+    let dense_long = info.duration >= 1800.0 && (info.duration / frame_count.max(1) as f64) < 2.5;
+    let heavy_codec_hd = matches!(info.codec.as_str(), "av1" | "prores" | "dnxhd") && info.height >= 1080;
+
+    if pixels >= 3840 * 2160
+        || info.height >= 2160
+        || info.bitrate >= 25_000_000
+        || info.file_size >= 1_500_000_000
+        || heavy_codec_hd
+        || dense_long
+    {
+        VideoWeight::Heavy
+    } else if info.height >= 1080 || info.bitrate >= 8_000_000 || info.file_size >= 300_000_000 {
+        VideoWeight::Medium
+    } else {
+        VideoWeight::Light
+    }
+}
+
+pub fn sanitize_frame_prefix(raw: &str) -> String {
+    let sanitized: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+
+    let mut collapsed = String::with_capacity(sanitized.len());
+    let mut prev_sep = false;
+    for c in sanitized.chars() {
+        let is_sep = c == ' ' || c == '_';
+        if is_sep {
+            if !prev_sep && !collapsed.is_empty() {
+                collapsed.push('_');
+            }
+            prev_sep = true;
+        } else {
+            collapsed.push(c);
+            prev_sep = false;
+        }
+    }
+
+    let trimmed = collapsed.trim_matches(|c| c == '_' || c == '.' || c == ' ');
+    let truncated: String = trimmed.chars().take(40).collect();
+    let final_name = truncated.trim_matches(|c| c == '_' || c == '.' || c == ' ');
+
+    if final_name.is_empty() {
+        "frame".to_string()
+    } else {
+        final_name.to_string()
+    }
+}
+
+struct ResourceBudget {
+    capacity: usize,
+    state: Mutex<usize>,
+    cvar: Condvar,
+}
+
+struct BudgetGuard<'a> {
+    budget: &'a ResourceBudget,
+    cost: usize,
+}
+
+impl<'a> Drop for BudgetGuard<'a> {
+    fn drop(&mut self) {
+        let mut used = self.budget.state.lock().unwrap();
+        *used = used.saturating_sub(self.cost);
+        self.budget.cvar.notify_all();
+    }
+}
+
+impl ResourceBudget {
+    fn new(capacity: usize) -> Self {
+        Self {
+            capacity: capacity.max(1),
+            state: Mutex::new(0),
+            cvar: Condvar::new(),
+        }
+    }
+
+    fn acquire(&self, cost: usize) -> BudgetGuard<'_> {
+        let cost = cost.clamp(1, self.capacity);
+        let mut used = self.state.lock().unwrap();
+        while *used + cost > self.capacity {
+            used = self.cvar.wait(used).unwrap();
+        }
+        *used += cost;
+        BudgetGuard { budget: self, cost }
+    }
 }
 
 /// Shortens a video file stem to a safe, concise Windows folder name (max 32 chars).
@@ -432,6 +604,15 @@ fn build_accel_chain(requested: HwAccel, detected: &[HwAccel]) -> Vec<HwAccel> {
     }
 }
 
+fn safe_ffmpeg_threads(weight: VideoWeight) -> usize {
+    let cpus = num_cpus::get();
+    match weight {
+        VideoWeight::Heavy => cpus.saturating_sub(2).clamp(2, 8),
+        VideoWeight::Medium => (cpus / 3).clamp(1, 4),
+        VideoWeight::Light => (cpus / 4).clamp(1, 3),
+    }
+}
+
 fn run_dense_pass(
     ffmpeg: &Path,
     video_path: &Path,
@@ -439,6 +620,8 @@ fn run_dense_pass(
     duration: f64,
     frame_count: u32,
     jpeg_quality: u8,
+    frame_prefix: &str,
+    ffmpeg_threads: usize,
     accel: HwAccel,
     gpu_device: Option<usize>,
 ) -> Result<usize, String> {
@@ -453,9 +636,9 @@ fn run_dense_pass(
         }
     }
     let fps_filter = format!("fps={frame_count}/{duration:.6}");
-    let out_pattern = output_dir.join("frame_%04d.jpg");
+    let out_pattern = output_dir.join(format!("{frame_prefix}_%04d.jpg"));
 
-    cmd.args(["-threads", "0", "-i"])
+    cmd.args(["-threads", &ffmpeg_threads.to_string(), "-i"])
         .arg(video_path)
         .args(["-vf", &fps_filter, "-frames:v", &frame_count.to_string()])
         .args(["-q:v", &jpeg_quality.to_string(), "-y"])
@@ -488,6 +671,8 @@ fn run_sparse_parallel_seek(
     duration: f64,
     frame_count: u32,
     jpeg_quality: u8,
+    frame_prefix: &str,
+    weight: VideoWeight,
     accel: HwAccel,
     gpu_indices: &[usize],
     cancel: &AtomicBool,
@@ -495,42 +680,55 @@ fn run_sparse_parallel_seek(
     clear_jpg_files(output_dir);
     let timestamps = compute_evenly_spaced_timestamps(duration, frame_count);
 
-    let errors: Vec<String> = timestamps
-        .par_iter()
-        .enumerate()
-        .filter_map(|(idx, &ts)| {
-            if cancel.load(Ordering::Relaxed) {
-                return Some("Cancelado pelo usuário".to_string());
-            }
-            let out_file = output_dir.join(format!("frame_{:04}.jpg", idx + 1));
-            let mut cmd = new_command(ffmpeg);
-            cmd.args(["-hide_banner", "-loglevel", "error"]);
-            if let Some(flag) = accel.ffmpeg_flag() {
-                cmd.args(["-hwaccel", flag]);
-                if !gpu_indices.is_empty() {
-                    let dev = gpu_indices[idx % gpu_indices.len()];
-                    cmd.args(["-hwaccel_device", &dev.to_string()]);
-                }
-            }
-            cmd.args(["-ss", &format!("{ts:.3}"), "-i"])
-                .arg(video_path)
-                .args(["-frames:v", "1", "-q:v", &jpeg_quality.to_string(), "-y"])
-                .arg(&out_file);
+    let cpus = num_cpus::get();
+    let seek_workers = match weight {
+        VideoWeight::Heavy => (cpus / 2).clamp(2, 4),
+        VideoWeight::Medium | VideoWeight::Light => 2,
+    };
 
-            match cmd.output() {
-                Ok(out) if out.status.success() => None,
-                Ok(out) => {
-                    let msg = String::from_utf8_lossy(&out.stderr).trim().to_string();
-                    Some(if msg.is_empty() {
-                        format!("Erro no frame {}", idx + 1)
-                    } else {
-                        msg
-                    })
+    let run_seeks = || -> Vec<String> {
+        timestamps
+            .par_iter()
+            .enumerate()
+            .filter_map(|(idx, &ts)| {
+                if cancel.load(Ordering::Relaxed) {
+                    return Some("Cancelado pelo usuário".to_string());
                 }
-                Err(e) => Some(format!("Falha ao executar ffmpeg: {e}")),
-            }
-        })
-        .collect();
+                let out_file = output_dir.join(format!("{frame_prefix}_{:04}.jpg", idx + 1));
+                let mut cmd = new_command(ffmpeg);
+                cmd.args(["-hide_banner", "-loglevel", "error"]);
+                if let Some(flag) = accel.ffmpeg_flag() {
+                    cmd.args(["-hwaccel", flag]);
+                    if !gpu_indices.is_empty() {
+                        let dev = gpu_indices[idx % gpu_indices.len()];
+                        cmd.args(["-hwaccel_device", &dev.to_string()]);
+                    }
+                }
+                cmd.args(["-threads", "2", "-ss", &format!("{ts:.3}"), "-i"])
+                    .arg(video_path)
+                    .args(["-frames:v", "1", "-q:v", &jpeg_quality.to_string(), "-y"])
+                    .arg(&out_file);
+
+                match cmd.output() {
+                    Ok(out) if out.status.success() => None,
+                    Ok(out) => {
+                        let msg = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                        Some(if msg.is_empty() {
+                            format!("Erro no frame {}", idx + 1)
+                        } else {
+                            msg
+                        })
+                    }
+                    Err(e) => Some(format!("Falha ao executar ffmpeg: {e}")),
+                }
+            })
+            .collect()
+    };
+
+    let errors = match rayon::ThreadPoolBuilder::new().num_threads(seek_workers).build() {
+        Ok(pool) => pool.install(run_seeks),
+        Err(_) => run_seeks(),
+    };
 
     if cancel.load(Ordering::Relaxed) {
         return Err("Extração cancelada pelo usuário".to_string());
@@ -548,11 +746,13 @@ fn run_sparse_parallel_seek(
 
 pub fn extract_video_frames(
     ffmpeg: &Path,
-    ffprobe: &Path,
+    video_info: &VideoInfo,
+    weight: VideoWeight,
     video_path: &Path,
     output_dir: &Path,
     frame_count: u32,
     jpeg_quality: u8,
+    frame_prefix: &str,
     hwaccel: HwAccel,
     detected_hwaccels: &[HwAccel],
     gpu_indices: &[usize],
@@ -569,9 +769,10 @@ pub fn extract_video_frames(
     std::fs::create_dir_all(output_dir)
         .map_err(|e| format!("Não foi possível criar pasta de saída: {e}"))?;
 
-    let duration = probe_duration(ffprobe, video_path)?;
+    let duration = video_info.duration;
     let use_sparse_seek = frame_count == 1 || (duration / frame_count as f64) >= 2.5;
     let chain = build_accel_chain(hwaccel, detected_hwaccels);
+    let ffmpeg_threads = safe_ffmpeg_threads(weight);
 
     let mut last_err = String::from("Erro desconhecido");
     for accel in chain {
@@ -594,6 +795,8 @@ pub fn extract_video_frames(
                     duration,
                     frame_count,
                     jpeg_quality,
+                    frame_prefix,
+                    weight,
                     accel,
                     active_gpus,
                     cancel,
@@ -606,6 +809,8 @@ pub fn extract_video_frames(
                     duration,
                     frame_count,
                     jpeg_quality,
+                    frame_prefix,
+                    ffmpeg_threads,
                     accel,
                     active_gpus.first().copied(),
                 )
@@ -629,6 +834,7 @@ pub fn extract_video_frames(
                         elapsed: started.elapsed(),
                         accel_used: accel,
                         accel_label,
+                        weight,
                     });
                 }
                 Err(e) => {
@@ -648,16 +854,19 @@ pub fn run_extraction_batch(
     base_output_dir: PathBuf,
     frame_count: u32,
     jpeg_quality: u8,
+    frame_prefix: String,
     hwaccel: HwAccel,
     detected_hwaccels: Vec<HwAccel>,
     multi_gpu: bool,
     gpus: Vec<GpuDevice>,
     parallel_videos: usize,
+    auto_resource_control: bool,
     cancel: Arc<AtomicBool>,
     tx: Sender<ProgressEvent>,
 ) {
     let batch_start = Instant::now();
     let total = videos.len();
+    let prefix = sanitize_frame_prefix(&frame_prefix);
     let all_gpu_indices: Vec<usize> = gpus.iter().map(|g| g.index).collect();
     let use_multi_gpu = multi_gpu && all_gpu_indices.len() > 1 && hwaccel != HwAccel::Cpu;
 
@@ -672,6 +881,7 @@ pub fn run_extraction_batch(
         .collect();
 
     let threads = parallel_videos.max(1).min(total.max(1));
+    let budget = Arc::new(ResourceBudget::new(threads));
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(threads)
         .build();
@@ -689,14 +899,50 @@ pub fn run_extraction_batch(
             .unwrap_or("vídeo")
             .to_string();
 
+        let info = match probe_video_info(&ffprobe, video) {
+            Ok(i) => i,
+            Err(e) => {
+                failed.fetch_add(1, Ordering::Relaxed);
+                let _ = tx.send(ProgressEvent::Log(format!("[ERRO] {}: {}", video_name, e)));
+                let _ = tx.send(ProgressEvent::VideoFinished {
+                    index: *idx,
+                    total,
+                    result: Err(e),
+                });
+                return;
+            }
+        };
+
+        let weight = classify_video_weight(&info, frame_count);
+        let cost = if auto_resource_control {
+            match weight {
+                VideoWeight::Heavy => threads,
+                VideoWeight::Medium => (threads / 2).max(1),
+                VideoWeight::Light => 1,
+            }
+        } else {
+            1
+        };
+
+        let _guard = budget.acquire(cost);
+        if cancel.load(Ordering::Relaxed) {
+            return;
+        }
+
+        let exec_mode = if cost >= threads && threads > 1 {
+            "isolado"
+        } else {
+            "paralelo"
+        };
+
         let _ = tx.send(ProgressEvent::VideoStarted {
             index: *idx,
             total,
-            video_name: video_name.clone(),
+            video_name: format!("{} [{} | {}]", video_name, weight.label(), exec_mode),
         });
 
         let assigned_gpus: Vec<usize> = if use_multi_gpu {
-            if total == 1 {
+            if total == 1 || (auto_resource_control && weight == VideoWeight::Heavy) {
                 all_gpu_indices.clone()
             } else {
                 vec![all_gpu_indices[*idx % all_gpu_indices.len()]]
@@ -707,11 +953,13 @@ pub fn run_extraction_batch(
 
         let result = extract_video_frames(
             &ffmpeg,
-            &ffprobe,
+            &info,
+            weight,
             video,
             out_dir,
             frame_count,
             jpeg_quality,
+            &prefix,
             hwaccel,
             &detected_hwaccels,
             &assigned_gpus,
@@ -722,8 +970,9 @@ pub fn run_extraction_batch(
             Ok(r) => {
                 succeeded.fetch_add(1, Ordering::Relaxed);
                 let _ = tx.send(ProgressEvent::Log(format!(
-                    "[OK] {} -> {} frames em {:.2}s ({}) | Pasta: {}",
+                    "[OK] {} [{}] -> {} frames em {:.2}s ({}) | Pasta: {}",
                     video_name,
+                    r.weight.label(),
                     r.frames_extracted,
                     r.elapsed.as_secs_f64(),
                     r.accel_label,
@@ -797,5 +1046,46 @@ mod tests {
 
         let single = compute_evenly_spaced_timestamps(10.0, 1);
         assert_eq!(single, vec![5.0]);
+    }
+
+    #[test]
+    fn test_sanitize_frame_prefix() {
+        assert_eq!(sanitize_frame_prefix(""), "frame");
+        assert_eq!(sanitize_frame_prefix("   ...___   "), "frame");
+        assert_eq!(sanitize_frame_prefix("cena:01/teste*"), "cena_01_teste");
+        assert_eq!(sanitize_frame_prefix("meu_frame"), "meu_frame");
+    }
+
+    #[test]
+    fn test_classify_video_weight() {
+        let light = VideoInfo {
+            duration: 60.0,
+            width: 1280,
+            height: 720,
+            bitrate: 2_000_000,
+            file_size: 15_000_000,
+            codec: "h264".to_string(),
+        };
+        assert_eq!(classify_video_weight(&light, 60), VideoWeight::Light);
+
+        let medium = VideoInfo {
+            duration: 120.0,
+            width: 1920,
+            height: 1080,
+            bitrate: 10_000_000,
+            file_size: 150_000_000,
+            codec: "h264".to_string(),
+        };
+        assert_eq!(classify_video_weight(&medium, 60), VideoWeight::Medium);
+
+        let heavy = VideoInfo {
+            duration: 60.0,
+            width: 3840,
+            height: 2160,
+            bitrate: 45_000_000,
+            file_size: 350_000_000,
+            codec: "hevc".to_string(),
+        };
+        assert_eq!(classify_video_weight(&heavy, 60), VideoWeight::Heavy);
     }
 }
